@@ -5,7 +5,7 @@
 # assume Docker Hub for short names.
 #
 # Milestone 1 services: postgres, seaweedfs (S3), s3-init, generator.
-# Spark (Milestone 2) will be added to this same file.
+# Milestone 2: spark (Spark 4.1 + Iceberg 1.12, JDBC catalog, S3FileIO).
 
 name: galaxberg
 
@@ -99,6 +99,33 @@ services:
     profiles: ["tools"]
     volumes:
       - ./data/seed:/out
+
+  # ---------------------------------------------------------------------------
+  # Apache Spark 4.1 (Java 21) with Iceberg 1.12. A long-lived container that
+  # idles; `make ingest` etc. run `spark-sql` inside it. Each run is its own
+  # local Spark application (UI on :4040 while it runs).
+  # ---------------------------------------------------------------------------
+  spark:
+    build:
+      context: ./lakehouse/spark
+    image: localhost/galaxberg-spark:dev
+    container_name: galaxberg-spark
+    depends_on:
+      postgres:
+        condition: service_healthy
+      seaweedfs:
+        condition: service_healthy
+    command: ["sleep", "infinity"]
+    environment:
+      AWS_REGION: us-east-1
+    ports:
+      - "${SPARK_UI_PORT:-4040}:4040"
+    volumes:
+      - ./lakehouse/spark/conf/spark-defaults.conf:/opt/spark/conf/spark-defaults.conf:ro
+      - ./lakehouse/spark/conf/log4j2.properties:/opt/spark/conf/log4j2.properties:ro
+      - ./lakehouse:/galaxberg/lakehouse:ro
+      - ./sql:/galaxberg/sql:ro
+      - ./tests:/galaxberg/tests:ro
 
 volumes:
   pg-data:

@@ -10,7 +10,7 @@ This repository uses it to teach how a modern **data lakehouse** works, for **Ja
 
 Everything runs locally in containers. No cloud account is needed.
 
-> **Status:** Milestone 1 of 6 is done (infrastructure, schema, data generator, seeding). See [STATUS.md](STATUS.md).
+> **Status:** Milestone 1 is done; Milestone 2 (Spark + Iceberg, `orders` ingested incrementally) is mostly done. See [STATUS.md](STATUS.md). A full blog-style rewrite of this README is next.
 
 ## Architecture (target)
 
@@ -80,7 +80,10 @@ All people, sellers and brands are synthetic, and email addresses use `example.c
 | SeaweedFS      | 4.48                            | S3-compatible object storage (see below) |
 | Java (generator) | 21 (Temurin 21.0.8 JRE)       | Compiled with `--release 21` |
 | Maven image    | 3.9.11-eclipse-temurin-21       | Builds the generator |
-| Spark / Iceberg / Delta | to be pinned in Milestones 2 and 5 | |
+| Spark          | 4.1.3 (Scala 2.13, Java 21)     | `apache/spark:4.1.3-scala2.13-java21-ubuntu`; not Java 25 (see STATUS.md) |
+| Iceberg        | 1.12.0                          | `iceberg-spark-runtime-4.1_2.13` + `iceberg-aws-bundle` |
+| PostgreSQL JDBC | 42.7.14                        | Used by Spark to read the marketplace DB |
+| Delta Lake     | to be pinned in Milestone 5     | Candidate: 4.4.1 (`delta-spark_4.1_2.13`) |
 
 **Why SeaweedFS and not MinIO?** MinIO stopped publishing community container images in late 2025, so not even
 `minio/minio:latest` can be pulled any more. SeaweedFS is Apache-2.0 licensed, actively maintained, and publishes
@@ -103,7 +106,7 @@ lakehouse/ sql/ demos/ docs/   filled in by later milestones
 ## Roadmap
 
 1. ✅ Repository, Compose infrastructure, PostgreSQL schema, Java data generator, `make seed`
-2. ⏳ Spark + Iceberg + JDBC catalog on SeaweedFS: ingest and query one table end-to-end
+2. 🚧 Spark + Iceberg + JDBC catalog on SeaweedFS: ingest and query one table end-to-end
 3. ⏳ Ingest all tables, analytical SQL (top products, cantons, language regions, Black Friday...)
 4. ⏳ Iceberg feature demos: time travel, schema and partition evolution, updates and deletes, metadata, compaction
 5. ⏳ Delta Lake and a repeatable Iceberg-vs-Delta comparison suite with real benchmarks
