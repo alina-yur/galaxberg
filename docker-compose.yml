@@ -1,0 +1,105 @@
+# Galaxberg local lakehouse stack.
+#
+# Works with both `podman compose` and `docker compose`.
+# Image names are fully qualified (docker.io/...) because Podman does not
+# assume Docker Hub for short names.
+#
+# Milestone 1 services: postgres, seaweedfs (S3), s3-init, generator.
+# Spark (Milestone 2) will be added to this same file.
+
+name: galaxberg
+
+services:
+
+  # ---------------------------------------------------------------------------
+  # PostgreSQL: the transactional (OLTP) marketplace database.
+  # It also hosts a *separate* database, `iceberg_catalog`, which the Iceberg
+  # JDBC catalog uses from Milestone 2 onward.
+  # ---------------------------------------------------------------------------
+  postgres:
+    image: docker.io/library/postgres:17.6
+    container_name: galaxberg-postgres
+    environment:
+      POSTGRES_USER: ${PG_USER:-galaxberg}
+      POSTGRES_PASSWORD: ${PG_PASSWORD:-galaxberg}
+      POSTGRES_DB: ${PG_DB:-galaxberg}
+      ICEBERG_CATALOG_PASSWORD: ${ICEBERG_CATALOG_PASSWORD:-iceberg}
+    ports:
+      - "${PG_PORT:-5432}:5432"
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+      - ./postgres/init:/docker-entrypoint-initdb.d:ro
+      - ./postgres:/galaxberg/postgres:ro
+      - ./sql:/galaxberg/sql:ro
+      - ./tests:/galaxberg/tests:ro
+      - ./data/seed:/galaxberg/seed-data:ro
+    command: >
+      postgres
+        -c shared_buffers=512MB
+        -c max_wal_size=2GB
+        -c work_mem=32MB
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+
+  # ---------------------------------------------------------------------------
+  # SeaweedFS: local S3-compatible object storage (the "data lake" disk).
+  # One process runs master + volume + filer + S3 gateway, which is plenty for
+  # a laptop. Lakehouse table files (Parquet + metadata) will live here.
+  # ---------------------------------------------------------------------------
+  seaweedfs:
+    image: docker.io/chrislusf/seaweedfs:4.48
+    container_name: galaxberg-seaweedfs
+    command: >
+      server
+        -dir=/data
+        -ip=seaweedfs
+        -ip.bind=0.0.0.0
+        -volume.max=0
+        -master.volumeSizeLimitMB=1024
+        -s3
+        -s3.port=8333
+        -s3.config=/etc/seaweedfs/s3.json
+    ports:
+      - "${S3_PORT:-8333}:8333"      # S3 API
+      - "${FILER_PORT:-8888}:8888"   # filer HTTP UI: browse buckets in a browser
+    volumes:
+      - s3-data:/data
+      - ./infra/seaweedfs/s3.json:/etc/seaweedfs/s3.json:ro
+    healthcheck:
+      # The S3 gateway answers unauthenticated requests with 403, which still
+      # proves it is up. --spider avoids downloading a body.
+      test: ["CMD-SHELL", "wget -q --spider http://127.0.0.1:8333/ 2>&1 | grep -qE '403|Forbidden' || wget -q --spider http://127.0.0.1:8333/"]
+      interval: 3s
+      timeout: 3s
+      retries: 40
+
+  # One-shot job: create the lakehouse buckets (idempotent).
+  s3-init:
+    image: docker.io/chrislusf/seaweedfs:4.48
+    container_name: galaxberg-s3-init
+    depends_on:
+      seaweedfs:
+        condition: service_healthy
+    entrypoint: ["/bin/sh", "/init/create-buckets.sh"]
+    volumes:
+      - ./infra/seaweedfs/create-buckets.sh:/init/create-buckets.sh:ro
+    restart: "no"
+
+  # ---------------------------------------------------------------------------
+  # Java 21 data generator. Not a long-running service: invoked with
+  # `compose run --rm generator ...` by `make generate`.
+  # ---------------------------------------------------------------------------
+  generator:
+    build:
+      context: ./app/java-data-generator
+    image: localhost/galaxberg-generator:dev
+    profiles: ["tools"]
+    volumes:
+      - ./data/seed:/out
+
+volumes:
+  pg-data:
+  s3-data:

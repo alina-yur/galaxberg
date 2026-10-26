@@ -1,0 +1,14 @@
+{
+  "identities": [
+    {
+      "name": "galaxberg",
+      "credentials": [
+        {
+          "accessKey": "galaxberg",
+          "secretKey": "galaxberg-secret"
+        }
+      ],
+      "actions": ["Admin", "Read", "Write", "List", "Tagging"]
+    }
+  ]
+}
