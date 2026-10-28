@@ -140,8 +140,20 @@ new nodes for what changed.
 
 ## 4. One ingest run, step by step
 
-What `bin/ingest-to-iceberg.sh` does, process by process (SQL in
-[lakehouse/iceberg/ingest/orders.sql](../lakehouse/iceberg/ingest/orders.sql)):
+First the overall shape: the script turns the table list ([bin/lib/tables.sh](../bin/lib/tables.sh)) into one SQL
+script and runs it in a single Spark session, table by table in dependency order:
+
+```mermaid
+flowchart LR
+    list["bin/lib/tables.sh<br/>table · strategy · key · split column"] --> render["bin/ingest-to-iceberg.sh<br/>fills in the ${…} placeholders<br/>(render_sql)"]
+    ddl["ddl/TABLE.sql"] --> render
+    tpl["ingest/watermark_upsert.sql<br/>ingest/order_items.sql<br/>ingest/full_compare.sql"] --> render
+    render -- "one SQL stream on stdin" --> spark["spark-sql -f /dev/stdin<br/><i>one JVM, stops at the first error</i>"]
+    spark --> t1["cantons … customers<br/>full-compare"] --> t2["orders<br/>watermark"] --> t3["order_items<br/>child-of-orders"] --> t4["payments · returns · inventory<br/>watermark"]
+```
+
+Then, zoomed in on one table with the watermark strategy, process by process (SQL in
+[lakehouse/iceberg/ingest/watermark_upsert.sql](../lakehouse/iceberg/ingest/watermark_upsert.sql), shown for orders):
 
 ```mermaid
 sequenceDiagram
@@ -153,9 +165,8 @@ sequenceDiagram
     participant S3 as seaweedfs (S3)
 
     B->>PG: psql: SELECT max(order_id) (upper bound for parallel reads)
-    B->>SP: spark-sql -f ddl/orders.sql
+    B->>SP: one SQL stream: DDL + filled-in template for each table
     SP->>CAT: table exists? (CREATE TABLE IF NOT EXISTS → no-op after the first run)
-    B->>SP: spark-sql -f ingest/orders.sql --hivevar max_order_id=…
     SP->>CAT: current metadata.json of galaxberg.orders
     SP->>S3: read metadata, manifests; compute watermark = max(updated_at) − 10 min
     par 4 parallel JDBC range reads on order_id
@@ -163,11 +174,11 @@ sequenceDiagram
     end
     SP->>SP: drop rows Iceberg already has (anti-join), cache the batch
     alt batch is empty
-        SP-->>B: "no changes: nothing to commit"
+        SP-->>B: "orders: no changes, nothing to commit"
     else batch has rows
         SP->>S3: MERGE: write new Parquet files (copy-on-write) + manifest + manifest list + metadata.json
         SP->>CAT: UPDATE … SET metadata_location = new WHERE metadata_location = old
-        SP-->>B: rows_in_iceberg, new_watermark
+        SP-->>B: orders  watermark  <changed_rows>
     end
 ```
 
@@ -214,16 +225,19 @@ flowchart LR
         s5[inspect-iceberg.sh]
         s6[run-tests.sh]
         s7[test-incremental-ingest.sh]
+        s8[run-analytics.sh]
     end
     s1 --> dc[docker-compose.yml]
     s2 --> gen[app/java-data-generator]
     s2 --> sch[postgres/schema/*.sql<br/>postgres/seed/*.sql]
     s3 --> oltp[sql/transactional/oltp_demo.sql]
-    s4 --> ddl[lakehouse/iceberg/ddl/orders.sql]
-    s4 --> ing[lakehouse/iceberg/ingest/orders.sql]
+    s4 --> tl[bin/lib/tables.sh]
+    s4 --> ddl[lakehouse/iceberg/ddl/*.sql]
+    s4 --> ing[lakehouse/iceberg/ingest/*.sql]
+    s8 --> an[sql/analytics/*.sql]
     s5 --> insp[lakehouse/iceberg/inspect/orders.sql]
     s6 --> t1[tests/postgres/seed_checks.sql]
-    s6 --> t2[tests/lakehouse/orders_checks.sql]
+    s6 --> t2[tests/lakehouse/table_matches_postgres.sql<br/>orders_partitions.sql<br/>analytics_checks.sql]
     s6 --> t3[tests/lakehouse/pruning_query.sql]
     s7 --> t4[tests/lakehouse/incremental_changes.sql]
     s7 --> s4
@@ -235,7 +249,6 @@ pipefail`, and helpers that print each command before running it.
 
 ## 7. What changes in later milestones
 
-- **Milestone 3:** the other 10 tables follow the same pattern (declared DDL + incremental MERGE), plus analytical SQL.
 - **Milestone 4:** time travel, schema and partition evolution, merge-on-read with delete files, compaction and
   snapshot expiry, all observable with the same inspection queries.
 - **Milestone 5:** Delta Lake tables in the `delta-warehouse` bucket, written by the same Spark, for a side-by-side

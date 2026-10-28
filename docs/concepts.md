@@ -192,3 +192,38 @@ roughly ordered so that each one only uses terms defined above it.
 : Reading every insert, update and delete from the database's own change log (in PostgreSQL the *write-ahead log*,
   WAL), typically with Debezium and Kafka. The production standard for replicating OLTP data, because it also sees
   deletes and never misses late commits. Galaxberg uses a watermark instead because the brief excludes Kafka.
+
+**Full comparison**
+: Finding changes by reading the whole source table and comparing it with the copy (`EXCEPT`, plus keys that
+  disappeared). Sees inserts, updates and deletes without any help from the source, but costs a full read per run.
+  Galaxberg uses it for small tables without `updated_at`.
+
+**Child-of-parent watermark**
+: Finding new child rows (order lines) through their parent's timestamp (the order's `order_ts`). Works when children
+  never change and are written together with their parent.
+
+**Multi-table transaction**
+: One commit that changes several tables atomically. Iceberg commits are per table; the Iceberg REST catalog
+  protocol defines a multi-table commit that some catalogs implement. The JDBC catalog has none.
+
+## Analytics
+
+**Denormalised (wide) table or view**
+: One row that already carries all its context (the order line plus its order, product, category, canton...), the
+  opposite of the normalised OLTP schema. Makes analytical questions simple `GROUP BY`s.
+
+**Semantic layer**
+: One shared definition of business terms ("net revenue = line total minus VAT, cancelled orders excluded") that
+  every report uses. Galaxberg's is the `sales_lines` view.
+
+**Window function**
+: A calculation over a group of rows that keeps every row, e.g. `SUM(x) OVER ()` (a grand total on each row) or
+  `row_number() OVER (PARTITION BY customer_id ORDER BY order_ts)` (numbering each customer's orders).
+
+**Column pruning (projection pushdown)**
+: Reading only the columns a query needs. In a columnar format like Parquet the other columns are never read from
+  storage at all.
+
+**Query plan, `EXPLAIN`**
+: The steps a database chooses to answer a query (index scan or full scan, join method, ...). `EXPLAIN ANALYZE`
+  runs the query and reports what actually happened, including rows and pages read.

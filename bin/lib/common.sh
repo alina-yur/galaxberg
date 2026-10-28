@@ -40,6 +40,23 @@ pg_sql() { compose exec -T postgres psql -U "$PG_USER" -d "$PG_DB" -v ON_ERROR_S
 # statements without results; drop it. pipefail keeps spark-sql's exit code.
 spark_sql() { compose exec -T spark spark-sql -S "$@" | sed '/^Response code$/d'; }
 
+# Print a SQL template with its ${name} placeholders replaced:
+#   render_sql file.sql table=orders key_match="t.order_id = s.order_id"
+# Fails if a placeholder is left over, so a typo can't reach Spark half-filled.
+render_sql() {
+  local file="$1" sql pair name; shift
+  sql="$(cat "$file")"
+  for pair in "$@"; do
+    name="${pair%%=*}"
+    sql="${sql//"\${$name}"/${pair#*=}}"
+  done
+  local placeholder='\$\{[a-z_]+\}'
+  if [[ "$sql" =~ $placeholder ]]; then
+    fail "unfilled placeholder in $file: ${BASH_REMATCH[0]}"
+  fi
+  printf '%s\n' "$sql"
+}
+
 check_runtime() {
   "$CONTAINER" info >/dev/null 2>&1 || fail "cannot reach the '$CONTAINER' engine.
   Podman on macOS: run 'podman machine start'.

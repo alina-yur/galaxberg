@@ -9,8 +9,9 @@ open-format files in S3-style storage that Spark (and Snowflake, Databricks, AWS
 Along the way every layer is opened up and inspected, every term is defined, and every design decision has a written
 reason. Everything runs on a laptop in containers. No cloud account is needed.
 
-> **Status:** Milestones 1 and 2 are done: the shop database, and the `orders` table flowing incrementally into
-> Iceberg with tests. Next: the remaining tables and analytical SQL. Details in [STATUS.md](STATUS.md).
+> **Status:** Milestones 1–3 are done: the shop database, all 11 tables flowing incrementally into Iceberg, and the
+> business questions answered in SQL, all with tests. Next: Iceberg's features (time travel, schema and partition
+> evolution, compaction). Details in [STATUS.md](STATUS.md).
 > New words are explained where they first appear, and all of them are collected in the [glossary](docs/concepts.md).
 
 **Contents:**
@@ -18,10 +19,11 @@ reason. Everything runs on a laptop in containers. No cloud account is needed.
 [Why a lakehouse?](#1-the-problem-why-not-just-query-postgresql) ·
 [Architecture](#2-the-architecture) ·
 [Step A: the shop database](#3-step-a-the-shop-database) ·
-[Step B: into Iceberg](#4-step-b-copying-orders-into-iceberg) ·
+[Step B: into Iceberg](#4-step-b-copying-the-shop-into-iceberg) ·
 [Inside an Iceberg table](#5-inside-an-iceberg-table) ·
 [How a commit works](#6-how-a-commit-works) ·
-[How we know it's correct](#7-how-we-know-its-correct) ·
+[Step C: analytics](#7-step-c-asking-the-business-questions) ·
+[How we know it's correct](#8-how-we-know-its-correct) ·
 [Scripts](#scripts) ·
 [Dataset](#the-dataset) ·
 [Versions](#pinned-versions) ·
@@ -45,7 +47,8 @@ podman machine start
 bin/start-services.sh          # PostgreSQL, S3 storage and Spark, healthchecked (first run builds images)
 bin/seed-postgres.sh           # generate the shop's data and load it into PostgreSQL (~10 s)
 bin/run-oltp-demo.sh           # Step A: everyday shop operations in PostgreSQL (rolled back)
-bin/ingest-to-iceberg.sh       # Step B: copy orders into Iceberg (rerun it: nothing changes)
+bin/ingest-to-iceberg.sh       # Step B: copy all 11 tables into Iceberg (rerun it: nothing changes)
+bin/run-analytics.sh           # Step C: the business questions, answered on Iceberg
 bin/inspect-iceberg.sh         # look inside the Iceberg table, layer by layer
 bin/run-tests.sh               # all tests: PostgreSQL integrity, Iceberg equals PostgreSQL, ...
 bin/stop-services.sh           # stop (data kept)   |   bin/reset-everything.sh  deletes everything
@@ -148,58 +151,102 @@ faster than doing it row by row. ([postgres/](postgres/))
 
 ---
 
-## 4. Step B: copying orders into Iceberg
+## 4. Step B: copying the shop into Iceberg
 
-`bin/ingest-to-iceberg.sh` copies `marketplace.orders` into the Iceberg table `iceberg.galaxberg.orders`. Read the
-name as *catalog* `iceberg` . *namespace* `galaxberg` (a folder for tables, like a Java package) . *table* `orders`.
+`bin/ingest-to-iceberg.sh` copies all 11 shop tables from PostgreSQL (`marketplace.<table>`) into Iceberg tables
+`iceberg.galaxberg.<table>`. Read the name as *catalog* `iceberg` . *namespace* `galaxberg` (a folder for tables,
+like a Java package) . *table*.
 
-It runs two SQL files in Spark:
+For each table, two kinds of SQL file run in Spark:
 
-1. [lakehouse/iceberg/ddl/orders.sql](lakehouse/iceberg/ddl/orders.sql) creates the table **once**, with an explicit
-   schema: `NOT NULL` columns, comments, monthly partitioning, and `order_id` declared as the key.
+1. A **DDL** file in [lakehouse/iceberg/ddl/](lakehouse/iceberg/ddl/) creates the table **once**, with an explicit
+   schema: `NOT NULL` columns, comments, partitioning, and the primary key declared as Iceberg *identifier fields*.
    *DDL* (data definition language) is SQL that defines structure, like `CREATE TABLE`.
-2. [lakehouse/iceberg/ingest/orders.sql](lakehouse/iceberg/ingest/orders.sql) copies **only what changed** since
-   the last run, and merges it in.
+2. An **ingest** file in [lakehouse/iceberg/ingest/](lakehouse/iceberg/ingest/) copies **only what changed** since
+   the last run and merges it in, using one of three strategies (below).
 
-### Incremental ingestion with a watermark
+All of this runs in **one Spark session**: the script fills in the SQL templates per table and streams them to
+`spark-sql`, which stops at the first error. Starting Spark once per file instead would add 22 JVM start-ups of
+about 3.6 s each (measured).
 
-Copying all 100,000 orders every time would work, but it wastes time and grows with the table. Instead the job
-remembers how far it got:
+### Three ways to find "what changed"
+
+Copying every table in full on every run would work, but it wastes time and grows with the data. How to copy only
+the changes depends on what the source table offers, so each table gets the cheapest strategy that is still correct.
+The list lives in one place, [bin/lib/tables.sh](bin/lib/tables.sh):
+
+| Strategy | Tables | How it finds changes | Sees deletes? |
+|---|---|---|---|
+| **watermark** | orders, payments, returns, inventory | Rows whose `updated_at` is newer than the newest one already in Iceberg | No |
+| **child-of-orders** | order_items | Lines of orders placed since the newest order whose lines are in Iceberg (lines never change and are written with their order) | No |
+| **full-compare** | cantons, warehouses, categories, sellers, products, customers | Reads the whole (small) table and compares it with Iceberg | **Yes** |
+
+**1. Watermark** ([watermark_upsert.sql](lakehouse/iceberg/ingest/watermark_upsert.sql)) remembers how far it got:
 
 ```mermaid
 sequenceDiagram
     autonumber
     participant J as ingest-to-iceberg.sh (Spark)
-    participant I as Iceberg table orders
+    participant I as Iceberg table, e.g. orders
     participant P as PostgreSQL orders
 
     J->>I: SELECT max(updated_at): the watermark (minus 10 min overlap)
     J->>P: SELECT ... WHERE updated_at >= watermark
     Note over J,P: Spark puts the WHERE into the SQL it sends ("pushdown"),<br/>so only changed rows cross the network
-    P-->>J: changed rows only (all 100,000 on the first run)
+    P-->>J: changed rows only (all rows on the first run)
     J->>J: drop rows Iceberg already has in this version
     alt nothing changed
-        J-->>J: print "no changes: nothing to commit"
+        J-->>J: print "orders: no changes, nothing to commit"
     else some rows changed
         J->>I: MERGE INTO orders USING batch ON order_id<br/>update matched rows, insert new ones
         Note over I: ONE atomic commit = one new snapshot
     end
 ```
 
-- The **watermark** (or high-water mark) is the newest `updated_at` already in Iceberg, like a resume token.
-  PostgreSQL updates `updated_at` on every change, so "rows newer than the watermark" are exactly the new and changed
-  orders. The 10-minute overlap re-reads a few recent rows to cover transactions that committed late.
+- The **watermark** (or high-water mark) is the newest `updated_at` already in Iceberg, like a resume token. The
+  application sets `updated_at` on every change, so "rows newer than the watermark" are exactly the new and changed
+  rows. The 10-minute overlap re-reads a few recent rows to cover transactions that committed late.
 - **`MERGE`** is an **upsert** (update if the key exists, insert if not) in one statement, and in Iceberg one
   atomic commit: a reader sees the table before or after the merge, never half of it.
-- The job is **idempotent** (running it twice has the same effect as once). Run it again without changes and it
-  prints `no changes: nothing to commit` and creates no new version. That is checked by a test.
-- The first run is simply a `MERGE` into an empty table, i.e. a full load. There is no separate code path.
 
-**The honest limits, and what production would do.** A watermark can't see rows that are *deleted* in PostgreSQL
-(Galaxberg never deletes orders: cancelling is a status change), and it relies on `updated_at` being maintained.
-The production-grade approach is **CDC** (*change data capture*): a tool like Debezium reads PostgreSQL's own change
-log (the *write-ahead log*) and sees every insert, update and delete. It needs Kafka, which this project
-deliberately leaves out. See the [decision log](#decision-log).
+**2. Child of orders** ([order_items.sql](lakehouse/iceberg/ingest/order_items.sql)). `order_items` has no
+`updated_at`, but order lines never change after the order is placed and are inserted in the same transaction as
+their order. So the new lines are the lines of new orders. The job takes the `order_ts` of the newest order whose
+lines are already in Iceberg as its watermark, and lets PostgreSQL do the join (`... JOIN orders ... WHERE order_ts >=
+...`), so only new lines are sent. The watermark is derived from `order_items` itself rather than from `orders`, so a
+run that fails between the two tables can't skip lines.
+
+**3. Full comparison** ([full_compare.sql](lakehouse/iceberg/ingest/full_compare.sql)). Reference tables and
+customers have no `updated_at` at all. They are small, so the job reads them completely and compares with Iceberg:
+`SELECT * FROM postgres EXCEPT SELECT * FROM iceberg` gives the new and changed rows, and keys that Iceberg has but
+PostgreSQL doesn't are deletes. One `MERGE` applies all three:
+
+```sql
+MERGE INTO iceberg.galaxberg.customers t USING customers_batch s ON t.customer_id = s.customer_id
+WHEN MATCHED AND s._deleted THEN DELETE
+WHEN MATCHED THEN UPDATE SET *
+WHEN NOT MATCHED AND NOT s._deleted THEN INSERT *
+```
+
+This is the only strategy that sees deletes; its cost is a full read on every run, which is fine for 10,000
+customers and would not be for 10 million.
+
+**Common to all three:** the first run is simply a `MERGE` into an empty table, i.e. a full load, with no separate
+code path. Each changed table gets **one atomic commit**; a table without changes gets **no commit** at all (an empty
+`MERGE` would still create an empty snapshot, so it is skipped). So the job is **idempotent** (running it twice has
+the same effect as once), which a test checks for all 11 tables.
+
+Note that each table commits separately. A reader could, for a moment, see a new order whose lines haven't arrived
+yet. Iceberg commits are per table; the JDBC catalog has no multi-table transactions. (The Iceberg REST catalog
+protocol defines a multi-table commit, which some catalogs implement.) For analytics on data that is minutes old,
+this is the usual trade-off.
+
+**The honest limits, and what production would do.** The watermark strategies can't see rows that are *deleted* in
+PostgreSQL (Galaxberg never deletes orders, payments or returns: cancelling or refunding is a status change), and
+they rely on `updated_at` being maintained. The production-grade approach is **CDC** (*change data capture*): a tool
+like Debezium reads PostgreSQL's own change log (the *write-ahead log*) and sees every insert, update and delete,
+for every table, with no full reads. It needs Kafka, which this project deliberately leaves out. See the
+[decision log](#decision-log).
 
 **Why not just `DROP TABLE` and recreate it each time?** It's a common shortcut in demos, and it's wrong: while the
 table is dropped, readers get errors; the table's history (and time travel, Milestone 4) is destroyed; and other
@@ -216,6 +263,11 @@ filter on `order_ts` as usual.
 
 One subtlety we hit and test for: Iceberg's month transform works in **UTC**. An order placed at 00:23 on 1 January
 in Zurich (UTC+1) is still 31 December in UTC. That's why two years of data make **25** monthly partitions, not 24.
+
+**Only `orders` is partitioned.** Partitioning pays off when each partition holds a decent amount of data (Iceberg's
+default target file size is 512 MB). The other tables are a few MB each; splitting them would only create many tiny
+files. `orders` is partitioned anyway, slightly over-partitioned at this size, because it is the table that
+demonstrates partitioning, pruning and (in Milestone 4) partition evolution.
 
 ---
 
@@ -309,7 +361,58 @@ Other catalogs (REST catalogs such as Apache Polaris, AWS Glue, ...) implement t
 
 ---
 
-## 7. How we know it's correct
+## 7. Step C: asking the business questions
+
+`bin/run-analytics.sh` answers the brief's questions with Spark SQL on the Iceberg tables, one file per question in
+[sql/analytics/](sql/analytics/). It's read-only and takes about 18 s for all of them.
+
+**One definition of a sale.** All questions build on one view,
+[00_sales_lines.sql](sql/analytics/00_sales_lines.sql): one row per order line, with order, product, category,
+seller and canton joined in (a *wide*, *denormalised* row: all the context in one place, so each question becomes a
+simple `GROUP BY`). Cancelled orders are excluded, and **net revenue = line total minus the VAT it contains**: Swiss
+prices include VAT, but VAT belongs to the tax authority. Defining this once is what BI tools call a *semantic layer*;
+without one, two reports soon show two different revenues.
+
+| # | Question | File | What the data says (medium dataset, seed 20241129) |
+|---|---|---|---|
+| Q1 | Top-selling products? | [01_top_products.sql](sql/analytics/01_top_products.sql) | A laptop leads with 3.9 M CHF; Electronics is 46 % of revenue, Beauty & Health only 4 % despite many units sold. |
+| Q2 | Which cantons generate the most revenue? | [02_cantons.sql](sql/analytics/02_cantons.sql) | Zürich (17 %), Bern (12 %), Vaud (9 %): roughly population. Per inhabitant, small cantons like Glarus and Jura lead. |
+| Q3 | German- vs. French- vs. Italian-speaking regions? | [03_language_regions.sql](sql/analytics/03_language_regions.sql) | 71 / 25 / 4 % of revenue. Tastes differ: coffee machines are 8.5 % of revenue in Ticino vs. 5.4 % in German-speaking cantons; fragrances 1.7 % in Romandie vs. 1.1 %. |
+| Q4 | Highest return rates? | [04_returns.sql](sql/analytics/04_returns.sql) | Running shoes (19 % of units returned), sofas (16 %), mattresses; supplements lowest (1.6 %). |
+| Q5 | Revenue from returning customers? | [05_returning_customers.sql](sql/analytics/05_returning_customers.sql) | 93 % of revenue comes from repeat orders. 18 % of customers ordered once and bring 1.3 %; 9 % ordered 31+ times and bring 46 %. |
+| Q6 | Which sellers perform best? | [06_sellers.sql](sql/analytics/06_sellers.sql) | Revenue, commission and return rate side by side; Galaxberg's own first-party shop is 41 % of revenue. |
+| Q7 | How did Black Friday affect sales? | [07_black_friday.sql](sql/analytics/07_black_friday.sql) | 4.4× a normal November day in both years, Cyber Monday about 3×. Black Week (8 days) is 6.8 % of the year's revenue vs. 2.2 % if evenly spread. |
+
+The data is synthetic, so these "findings" are partly the patterns the generator was built with (see
+[The dataset](#the-dataset)). The point is that the queries find them, and the tests check the numbers are consistent.
+
+The SQL uses a few analyst tools worth knowing: **window functions** such as `SUM(...) OVER ()` (a total computed
+alongside grouped rows, for share columns) and `row_number() OVER (PARTITION BY customer_id ORDER BY order_ts)`
+(numbering each customer's orders, like sorting each group of a Java `groupingBy`); **`PIVOT`** (turning region
+values into columns); and the **median** as a baseline that, unlike the average, isn't pulled up by the spikes it
+is compared with.
+
+### Why these are analytical workloads: the query plans
+
+Run at the end of `bin/run-analytics.sh`, from [why_analytical_postgres.sql](sql/analytics/why_analytical_postgres.sql)
+and [why_analytical_spark.sql](sql/analytics/why_analytical_spark.sql). `EXPLAIN ANALYZE` makes a database run a
+query and report what it actually did. Measured on the medium dataset:
+
+| | Shop query: "my last 5 orders" | Analytical query: "revenue per canton" |
+|---|---|---|
+| PostgreSQL access path | *Index Scan* on `orders_customer_ts_idx` | *Seq Scan* (read everything) on `orders` and `order_items`, then hash join and aggregate |
+| Rows read | the customer's orders | **all** 100,000 orders and 176,712 order lines |
+| Data touched | **7 pages** of 8 KB | **4,398 pages ≈ 34 MB** |
+| Spark on Iceberg | not its job | reads only **3 of 19 columns** of `orders` and **3 of 11** of `order_items` (Parquet column pruning) |
+
+An index makes the first query cheap and can't help the second, which needs every row. Columnar storage helps the
+second: it reads only the columns it needs, and those compress well. (In this run PostgreSQL found every page in its
+memory cache, so the plans show the amount of work, not disk speed. Timing the two engines against each other on a
+laptop-sized dataset would say little; the real comparison benchmarks are planned for Milestone 5.)
+
+---
+
+## 8. How we know it's correct
 
 "It ran without errors" isn't proof. `bin/run-tests.sh` checks:
 
@@ -318,17 +421,21 @@ Other catalogs (REST catalogs such as Apache Polaris, AWS Glue, ...) implement t
 | `harness` | A failing SQL check really fails the script. (A real bug once hid a failing test; this guards it.) | [bin/run-tests.sh](bin/run-tests.sh) |
 | `generator` | Java unit tests: the same seed gives byte-identical files, a different seed different data, orders are internally consistent, VAT is extracted correctly from gross prices, Black Friday dates. | [app/java-data-generator](app/java-data-generator) |
 | `postgres` | Integrity of the seeded data: every table filled, 26 cantons, every order has items, subtotals and payments add up, no order before its customer signed up, consistent returns, Black Friday at least 3× a median day. | [tests/postgres/seed_checks.sql](tests/postgres/seed_checks.sql) |
-| `iceberg` | Iceberg equals PostgreSQL: a fingerprint (counts, sums, ranges), a **row-by-row** comparison in both directions, and per-month partition counts. | [tests/lakehouse/orders_checks.sql](tests/lakehouse/orders_checks.sql) |
+| `iceberg` | Each of the 11 Iceberg tables equals its PostgreSQL table **row by row** (`EXCEPT ALL` in both directions, which also catches duplicates), and every order sits in the right monthly partition. | [tests/lakehouse/table_matches_postgres.sql](tests/lakehouse/table_matches_postgres.sql), [orders_partitions.sql](tests/lakehouse/orders_partitions.sql) |
 | `pruning` | The Black Friday query reads only the November 2025 data file and skips the other 24, measured with Iceberg's own scan metrics. | [bin/run-tests.sh](bin/run-tests.sh), [tests/lakehouse/pruning_query.sql](tests/lakehouse/pruning_query.sql) |
+| `analytics` | All 7 question files run; the sales view neither loses nor duplicates order lines; net revenue is identical when computed independently in PostgreSQL; every breakdown (canton, region, category, seller) adds up to the same total; Black Friday is at least 3× a normal day. | [tests/lakehouse/analytics_checks.sql](tests/lakehouse/analytics_checks.sql) |
 
-`bin/test-incremental-ingest.sh` tests ingestion end to end: it ships 3 orders and places 1 new one in PostgreSQL,
-checks that the next ingest moves **exactly those 4 rows**, that Iceberg then matches PostgreSQL row for row, and that
-a rerun commits nothing. Then it restores the seeded state.
+`bin/test-incremental-ingest.sh` tests ingestion end to end. It simulates a day of shop activity in PostgreSQL across
+7 tables ([incremental_changes.sql](tests/lakehouse/incremental_changes.sql)): 3 orders shipped, 1 new order with its
+line and payment, a payment captured, a return requested, stock reserved, a price change, a customer opting in, and a
+customer **deleted**. It checks that the next ingest moves **exactly** the expected number of rows per table (4 orders,
+1 line, 2 payments, ..., 0 for untouched tables), that all tables then match PostgreSQL row for row, and that a rerun
+commits nothing. Then it restores the seeded state.
 
 Checks fail loudly with `raise_error(...)` in Spark SQL or `RAISE EXCEPTION` in PostgreSQL, which makes the script
 exit non-zero. A test you have never seen fail proves little, so the important ones were broken on purpose:
 deleting one order in Iceberg fails `iceberg`; filtering on a non-partition column fails `pruning`; removing
-`pipefail` fails `harness`.
+`pipefail` fails `harness`; letting cancelled orders into the sales view fails `analytics`.
 
 ---
 
@@ -343,9 +450,10 @@ command before running it, stop at the first error, and can be rerun safely unle
 | `bin/stop-services.sh` | Stop all containers. Data is kept. |
 | `bin/seed-postgres.sh` | Generate the dataset (`SIZE`, `SEED`) and load it into PostgreSQL, then run integrity checks. Recreates the schema. |
 | `bin/run-oltp-demo.sh` | Step A: everyday shop operations in PostgreSQL. Rolled back, data unchanged. |
-| `bin/ingest-to-iceberg.sh` | Step B: incremental upsert of orders into Iceberg. |
-| `bin/inspect-iceberg.sh` | Show the Iceberg table layer by layer: S3 files, catalog row, metadata tables. Read-only. |
-| `bin/run-tests.sh [group...]` | Run all tests, or the groups named: `harness generator postgres iceberg pruning`. Read-only. |
+| `bin/ingest-to-iceberg.sh` | Step B: incremental copy of all 11 tables into Iceberg. |
+| `bin/run-analytics.sh [NN]` | Step C: the business questions, then the query-plan comparison. `07` runs only Q7. Read-only. |
+| `bin/inspect-iceberg.sh` | Show the `orders` Iceberg table layer by layer: S3 files, catalog row, metadata tables. Read-only. |
+| `bin/run-tests.sh [group...]` | Run all tests, or the groups named: `harness generator postgres iceberg pruning analytics`. Read-only. |
 | `bin/test-incremental-ingest.sh` | End-to-end incremental test. **Changes data**, then restores the seeded state. |
 | `bin/open-psql.sh` | Interactive SQL shell on PostgreSQL. |
 | `bin/open-spark-sql.sh` | Interactive Spark SQL shell; try `SELECT count(*) FROM galaxberg.orders;`. |
@@ -413,6 +521,12 @@ Every choice, with the reason and the alternatives that were rejected.
 | **Iceberg format version 2** | Read and written by every major engine today (Spark, Trino, Flink, Snowflake, Databricks, Athena, BigQuery). | v3 (deletion vectors, row lineage): newer, not yet universally supported; discussed in Milestone 4/5. |
 | **Declared DDL + incremental `MERGE`** | Atomic, idempotent, moves only changed rows; keeps `NOT NULL`, comments and partitioning under control. | `DROP TABLE` + `CREATE TABLE AS SELECT` (CTAS): breaks readers mid-load, destroys history, infers every column as nullable. |
 | **Watermark on `updated_at` (10-min overlap)** | Simple, needs nothing beyond SQL; limits are documented. | CDC with Debezium: the production standard (sees deletes, no late-commit window), but needs Kafka, which the brief excludes. |
+| **Three ingestion strategies, chosen per table** (watermark / child-of-orders / full-compare) | Each uses what the source table offers: `updated_at` where it exists; the immutability of order lines; a full comparison for small tables, which also sees deletes. | One strategy for all: a full reload is wasteful for big tables, and a watermark is impossible without `updated_at`. Adding `updated_at` to every table: a schema change to the shop just for the pipeline (what production would do, or use CDC). |
+| **order_items' watermark derived from order_items itself** | A run that fails after committing orders can't make the next run skip lines. | Taking the watermark from `orders`: simpler, but loses lines after a partial failure. |
+| **One Spark session per ingest run** (templates rendered in bash, streamed to `spark-sql`) | One JVM start instead of 22; `spark-sql` stops at the first error. | One `spark-sql -f` per file: ~80 s of start-ups. A long-running Spark server (Spark Connect / Thrift): another moving part. A metadata-driven Java job: more code than SQL templates. |
+| **One commit per table, no cross-table transaction** | What Iceberg offers per table; readers may briefly see an order before its lines. | Multi-table commits: in the Iceberg REST catalog protocol, not in the JDBC catalog. |
+| **Only `orders` is partitioned** | The other tables are a few MB; partitioning them would only create tiny files. | Partitioning everything by habit. |
+| **One shared sales view for all analytics** (net revenue excl. VAT, cancelled excluded) | Every question uses the same definition of revenue; tested against PostgreSQL. | Each query with its own joins and filters: definitions drift. A materialised table: not needed at this size (Spark folds the view into each query). |
 | **Skip empty MERGEs** (`EXECUTE IMMEDIATE`) | An empty MERGE would still create an empty snapshot and clutter history. | `BEGIN … IF … END` SQL scripting: reads better, but the `spark-sql` CLI splits files on `;`. |
 | **Monthly hidden partitioning on `order_ts`** | Matches "by month" analytics; queries filter on `order_ts` and prune automatically. | No partitioning (every query scans everything); daily (730 tiny files at this size). Small files get compacted in Milestone 4. |
 | **Copy-on-write for MERGE** (Iceberg's default) | Fastest reads; the ingest rewrites few files per run. | Merge-on-read: faster writes, slower reads until compaction. Compared in Milestone 4. |
@@ -427,22 +541,23 @@ Every choice, with the reason and the alternatives that were rejected.
 | **Generator runs in a container** | Same Java 21 build whatever JDK the host has. | Running on the host JDK. |
 | **No application framework (no Spring)** | The generator is a run-once CLI and transformations are SQL. | Spring Boot: weight without benefit here. A long-running order service could later make incremental ingestion more vivid. |
 | **Bash scripts in `bin/`, named by what they do** | Familiar to Java developers (`bin/` in Kafka, Spark, Tomcat); preinstalled; `set -euo pipefail` makes failures stop the script. | **Make**, which the brief suggested: unfamiliar to most Java developers, and macOS's Make 3.81 silently ignored the setting that propagates pipeline failures, which once hid a failing test. Maven or Gradle: wrong tool for orchestrating containers. |
-| **Tests compare Iceberg to PostgreSQL row by row** | A fingerprint (counts, sums) can hide compensating errors; `EXCEPT ALL` in both directions can't. | Row counts only. |
+| **Tests compare Iceberg to PostgreSQL row by row, for every table** | A fingerprint (counts, sums) can hide compensating errors; `EXCEPT ALL` in both directions can't. | Row counts only. |
 
 ---
 
 ## Repository layout
 
 ```text
-bin/                          the scripts you run (bin/lib/common.sh: shared helpers)
+bin/                          the scripts you run (bin/lib/: shared helpers and the table list)
 app/java-data-generator/      Java 21 data generator, no runtime dependencies
 postgres/init/                one-time DB setup (creates the iceberg_catalog database)
 postgres/schema/              shop schema: tables, then foreign keys and indexes after the bulk load
 postgres/seed/                COPY-based bulk load
 sql/transactional/            Step A: OLTP demo
+sql/analytics/                Step C: business questions (00_sales_lines.sql defines a sale) and query-plan comparison
 lakehouse/spark/              Spark image (Dockerfile) and configuration (Iceberg catalog, S3)
 lakehouse/iceberg/ddl/        Iceberg table definitions
-lakehouse/iceberg/ingest/     incremental ingestion jobs
+lakehouse/iceberg/ingest/     the three ingestion strategies (SQL templates)
 lakehouse/iceberg/inspect/    metadata exploration queries
 tests/                        SQL checks for PostgreSQL and the lakehouse
 infra/seaweedfs/              S3 credentials and bucket creation
@@ -455,7 +570,7 @@ docs/                         architecture details and the glossary
 
 1. ✅ Infrastructure, PostgreSQL schema, deterministic Java data generator
 2. ✅ Spark + Iceberg + JDBC catalog on S3: `orders` ingested incrementally, with tests
-3. ⏳ Ingest all 11 tables; analytical SQL (top products, cantons, language regions, Black Friday, returns)
+3. ✅ All 11 tables ingested incrementally (three strategies); analytical SQL for the brief's seven questions
 4. ⏳ Iceberg features: time travel, schema and partition evolution, row-level updates and deletes
    (copy-on-write vs. merge-on-read), compaction, snapshot expiry
 5. ⏳ Delta Lake on the same Spark, and a repeatable Iceberg-vs-Delta comparison with real, documented benchmarks

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Runs the tests. Read-only: changes no data.
 #   bin/run-tests.sh            all of them, in this order
-#   bin/run-tests.sh iceberg    just one group: harness | generator | postgres | iceberg | pruning
+#   bin/run-tests.sh iceberg    just one group: harness | generator | postgres | iceberg | pruning | analytics
 # Expects a seeded and ingested stack. The slower test that changes data is
 # bin/test-incremental-ingest.sh.
 source "$(dirname "$0")/lib/common.sh"
@@ -34,8 +34,17 @@ test_postgres() {
 }
 
 test_iceberg() {
-  step "Iceberg: orders must match PostgreSQL row for row"
-  spark_sql -f /galaxberg/tests/lakehouse/orders_checks.sql
+  step "Iceberg: every table matches PostgreSQL row for row; orders are in the right monthly partitions"
+  local sql="" table
+  source "$BIN/lib/tables.sh"
+  while read -r table _; do
+    if [ -n "$table" ]; then
+      sql+="$(render_sql tests/lakehouse/table_matches_postgres.sql table="$table")"$'\n'
+    fi
+  done <<<"$TABLES"
+  sql+="$(cat tests/lakehouse/orders_partitions.sql)"
+  # One Spark session for all checks; it stops at the first failing one.
+  compose exec -T spark spark-sql -S -f /dev/stdin <<<"$sql" | sed '/^Response code$/d'
 }
 
 # Partition pruning: a filter on order_ts must read only the matching month's
@@ -76,11 +85,20 @@ test_pruning() {
   echo "OK: only the November 2025 file(s) were read; the others were skipped from metadata"
 }
 
-groups="${*:-harness generator postgres iceberg pruning}"
+# The analytical SQL runs without errors and its results are consistent:
+# all 7 question files run (their output is discarded), then invariants are
+# checked in the same session (tests/lakehouse/analytics_checks.sql).
+test_analytics() {
+  step "Analytics: every question runs; totals agree with PostgreSQL and across breakdowns"
+  cat sql/analytics/[0-9][0-9]_*.sql tests/lakehouse/analytics_checks.sql |
+    compose exec -T spark spark-sql -S -f /dev/stdin | grep -E '^(OK|result)' | grep -v '^result$'
+}
+
+groups="${*:-harness generator postgres iceberg pruning analytics}"
 for g in $groups; do
   case "$g" in
-    harness|generator|postgres|iceberg|pruning) ;;
-    *) fail "unknown test group '$g' (expected: harness generator postgres iceberg pruning)" ;;
+    harness|generator|postgres|iceberg|pruning|analytics) ;;
+    *) fail "unknown test group '$g' (expected: harness generator postgres iceberg pruning analytics)" ;;
   esac
 done
 for g in $groups; do "test_$g"; done

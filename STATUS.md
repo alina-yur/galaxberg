@@ -2,10 +2,11 @@
 
 _Last updated: 2026-10-28_
 
-Milestones 1 and 2 are done. The `orders` table flows incrementally from PostgreSQL into Iceberg, and the tests
-compare the two row by row and measure partition pruning. Next is Milestone 3: the other 10 tables and analytical SQL.
+Milestones 1, 2 and 3 are done. All 11 shop tables flow incrementally from PostgreSQL into Iceberg (three
+strategies), the brief's seven business questions are answered in Spark SQL, and the tests compare every table row
+by row and check the analytics for consistency. Next is Milestone 4: Iceberg's features.
 
-The full explanation of what was built and why is in [README.md](README.md) (walkthrough + decision log),
+The full explanation is in [README.md](README.md) (walkthrough, results, decision log),
 [docs/architecture.md](docs/architecture.md) and [docs/concepts.md](docs/concepts.md) (glossary). This file tracks
 progress, what was verified and how, and what is still open.
 
@@ -16,74 +17,79 @@ deterministic Java 21 generator (small/medium/large), bulk load with foreign key
 
 ## Milestone 2: done ✅
 
-Spark 4.1.3 / Java 21 image with checksummed Iceberg 1.12.0 jars; JDBC catalog in `iceberg_catalog`; `S3FileIO` on
-SeaweedFS; `iceberg.galaxberg.orders` with declared DDL and monthly hidden partitioning; incremental watermark +
-`MERGE` ingestion; OLTP demo; inspection queries; tests.
+Spark 4.1.3 / Java 21 image with checksummed Iceberg 1.12.0 jars; JDBC catalog; `S3FileIO` on SeaweedFS;
+`orders` with declared DDL and monthly hidden partitioning; incremental watermark + `MERGE`; OLTP demo; inspection
+queries; bash scripts in `bin/` (Make removed after it hid a failing test); partition-pruning test.
+Details of that work are in git history (commit a7daf8b).
 
-### Changes on 2026-10-28
+## Milestone 3: done ✅
 
-1. **Fixed: failing tests could pass silently.** The earlier theory (`spark-sql -f` ignores a failing last statement)
-   was tested and is wrong: `spark-sql -f` exits 1 wherever the failing statement is. The real cause was the
-   Makefile. macOS ships GNU Make 3.81, which silently ignores `.SHELLFLAGS` (added in Make 3.82), so `pipefail` was
-   never on and `spark-sql … | sed` returned sed's exit code 0. **Consequence: all test results from before
-   2026-10-28 that went through a piped target were untrustworthy**, including the claim that `make test-ingest`
-   failed on a bad copy (re-verified below).
-2. **Make replaced by bash scripts in `bin/`**, each named for what it does (`bin/seed-postgres.sh`,
-   `bin/ingest-to-iceberg.sh`, …), with `set -euo pipefail` in `bin/lib/common.sh`. Written for bash 3.2 (macOS
-   `/bin/bash`). Reason: the audience are Java developers who rarely use Make, and Make's quirks caused bug 1. A
-   new test group `harness` checks that a failing psql and spark-sql statement fail the script.
-3. **Partition test rewritten.** The hard-coded "24–25 partitions" broke as soon as data outside the seed range
-   arrived (`test-incremental` adds an order dated today). It now checks that every month's partition holds exactly
-   PostgreSQL's orders for that month, computed in UTC like Iceberg's `month()` transform.
-4. **Partition pruning verified and tested** (was open issue 2). New test group `pruning` reads Iceberg's scan
-   metrics from Spark's event log. Iceberg's `LoggingMetricsReporter` was tried again and still logged nothing; the
-   event-log route works and is more robust anyway.
-5. **README rewritten** as a walkthrough for Java developers new to data engineering, with Mermaid diagrams and a
-   full decision log. New `docs/architecture.md` (containers, storage layout, ingest and commit sequences) and
-   `docs/concepts.md` (glossary).
-6. **Plain-language pass** over the SQL comments: abbreviations spelled out (CTAS, CDC, OLTP), jargon explained
-   (anti-join, watermark, upsert), outdated comments in the inspect queries corrected.
+| Piece | File(s) | What it does |
+|---|---|---|
+| DDL for 10 more tables | `lakehouse/iceberg/ddl/*.sql` | Explicit schemas in PostgreSQL's column order, comments, identifier fields (composite for inventory). Only `orders` is partitioned. |
+| Three ingestion strategies | `lakehouse/iceberg/ingest/{watermark_upsert,order_items,full_compare}.sql` | Watermark on `updated_at` (orders, payments, returns, inventory); order lines via their order's `order_ts`; full comparison with deletes for small tables without `updated_at`. |
+| Table list | `bin/lib/tables.sh` | One place that says which table uses which strategy; read by ingest, tests and reset. |
+| One-session ingest | `bin/ingest-to-iceberg.sh`, `render_sql` in `bin/lib/common.sh` | Fills in the templates per table and streams one SQL script to `spark-sql`; fails on an unfilled placeholder. |
+| Analytics | `sql/analytics/00..07_*.sql`, `bin/run-analytics.sh` | Shared `sales_lines` view (net revenue excl. VAT, cancelled excluded) and one file per question. |
+| "Why analytical" | `sql/analytics/why_analytical_{postgres,spark}.sql` | `EXPLAIN ANALYZE` in PostgreSQL for an OLTP query vs. an analytical one; Spark's plan showing column pruning. |
+| Tests | `tests/lakehouse/table_matches_postgres.sql`, `orders_partitions.sql`, `analytics_checks.sql`, `incremental_changes.sql` | All 11 tables row by row; analytics invariants; incremental test across 7 tables including a delete. |
 
 ### Verified (actually run, M4 MacBook, Podman VM 6 CPUs / 10 GB, 2026-10-28)
 
-- From a clean slate, with `/bin/bash` 3.2: `reset-everything`, `start-services`, `seed-postgres`, `run-oltp-demo`,
-  `ingest-to-iceberg`, `run-tests`, `test-incremental-ingest` all succeeded, in 129 s total (before the `pruning`
-  group was added; see the final run below).
-- Final run after all changes, same clean-slate sequence including the `pruning` group: all green, 131 s.
-- **Negative tests (each check seen failing on purpose):**
-  - `harness` fails when `pipefail` is removed from `common.sh` ("a failing spark-sql statement did not fail the script").
-  - `iceberg` fails (exit 1) after deleting one order in Iceberg.
-  - `pruning` fails when the query filters on `total_chf > 0` instead of `order_ts` (25 files read, 0 skipped).
-  - `run-tests.sh` rejects an unknown group name before running anything.
-- The partition check reports 25 months on the seed data and 26 after `test-incremental-ingest` adds today's order.
-- **Partition pruning:** the Black Friday 2025 query reads 1 data file and skips 24 (Iceberg scan metrics
-  `number of result data files` / `number of skipped data files`), 1 manifest scanned, 98 ms planning. Caveat:
-  with one file per month, the files' min/max of `order_ts` would also exclude them, so this proves skipping from
-  metadata, not which mechanism did it.
-- **Storage, measured:** 25 Parquet files, 4,350,294 bytes, 43.5 bytes per order (zstd); `orders.csv` is 19,636,896
-  bytes. The earlier figure of "~23 MB of CSV" was wrong; ~41 bytes/order was an earlier run's value.
-- The catalog's commit statement, read from `JdbcUtil` in the Iceberg 1.12.0 jar, is a conditional `UPDATE … WHERE
-  metadata_location = <old>`: a compare-and-set.
-- After the first ingest: 3 metadata.json versions (CREATE TABLE, SET IDENTIFIER FIELDS, MERGE), 1 snapshot
-  (operation `append`), 1 manifest listing 25 files.
-- `spark-sql` start-up overhead: 3.6 s for `SELECT 1`.
-- Carried over from 2026-10-26 (not affected by the pipefail bug, since observed directly): Spark pushes the watermark
-  filter into the PostgreSQL query (`PushedFilters` in EXPLAIN); a rerun without changes creates no snapshot; Black
-  Friday 2025 has 989 orders in both PostgreSQL and Iceberg.
+- **First load of the 10 new tables** (orders already present): 34 s, one Spark session. Row counts equal PostgreSQL:
+  cantons 26, warehouses 3, categories 28, sellers 80, products 2,000, customers 10,000, orders 100,000,
+  order_items 176,712, payments 103,049, returns 12,382, inventory 3,269.
+- **Rerun without changes:** all 11 tables report 0 changed rows and commit nothing; the metadata history doesn't grow
+  either (re-running `SET IDENTIFIER FIELDS` with the same fields writes no new metadata.json).
+- **Incremental test across 7 tables:** exactly orders 4, order_items 1, payments 2, returns 1, inventory 1, products 1,
+  customers 2 (of which 1 delete), all others 0. Afterwards all 11 tables match PostgreSQL row for row (customers
+  9,999), and a rerun is a no-op for all 11.
+- **`iceberg` test group:** all 11 tables equal PostgreSQL row by row (`EXCEPT ALL` both ways).
+- **`analytics` test group:** 172,459 sales lines (one per line of a non-cancelled order); net revenue
+  69,082,045.96 CHF identical in Iceberg and in PostgreSQL; all breakdowns add up; Black Friday ≥ 4.4× a median
+  November day in both years.
+- **Negative tests:** letting cancelled orders into `sales_lines` fails `analytics` (176,712 vs. 172,459 rows).
+  (Earlier ones still apply: deleting an Iceberg row fails `iceberg`, a non-partition filter fails `pruning`,
+  removing pipefail fails `harness`.)
+- **Query plans** (medium dataset, data in PostgreSQL's cache): "my last 5 orders" = Index Scan, 7 pages;
+  "revenue per canton" = Seq Scans over all orders and order lines, 4,398 pages (~34 MB). Spark reads 3 of 19
+  columns of orders and 3 of 11 of order_items.
+- All analytics run in 18 s. Results are in the README (section 7).
+- Building blocks tested before use: `EXECUTE IMMEDIATE` can create a JDBC view with a computed query; MERGE with an
+  extra `_deleted` source column and `UPDATE SET *` works; `spark-sql -f /dev/stdin` works and stops at the first
+  failing statement (exit 1).
+- **Final clean-slate run** (`/bin/bash` 3.2): reset-everything, start-services, seed-postgres, run-oltp-demo,
+  ingest-to-iceberg, run-analytics, run-tests (all 6 groups), test-incremental-ingest: all green, 198 s in total.
+
+### Bugs found and fixed while building
+
+- `podman compose exec -T` inside a `while read` loop swallowed the loop's input (the remaining table list). Fixed
+  with `</dev/null`.
+- A `[ … ] && echo` as the last command of a loop inside `$(…)` returned 1 and made `set -e` exit silently. Replaced
+  with `if`.
+- Q5b: Spark can't resolve an aggregate in `ORDER BY` when the `SELECT` has a window function; added an explicit
+  sort column.
 
 ### Not verified or known issues
 
-1. `SIZE=large` and Docker (instead of Podman) are untested.
+1. `SIZE=large` and Docker (instead of Podman) are untested. With the large dataset the full-compare tables are
+   100,000 customers and 10,000 products, which should still be fine, but it has not been run.
 2. The Mermaid diagrams were written for GitHub's renderer and not yet looked at rendered.
-3. Parquet file sizes vary slightly between runs (43.5 vs. ~41 bytes/order). Probably the row order within files
-   (parallel JDBC reads), which affects compression; not investigated.
+3. Parquet file sizes vary slightly between runs (43.5 vs. ~41 bytes/order); not investigated.
+4. A harmless warning remains in `run-analytics.sh` output (`Can't translate true to source filter`, from the
+   `VALUES` table in Q7).
+5. Cross-table consistency: tables commit one after another, so a reader during an ingest can see a new order before
+   its lines. Documented, not solved (no multi-table commits in the JDBC catalog).
 
-## Next session
+## Next session: Milestone 4 (Iceberg features)
 
-1. Milestone 3: ingest the remaining 10 tables. Generalise the DDL + MERGE pattern; decide per table whether a
-   watermark exists (`updated_at`) or a full-refresh MERGE is right (small reference tables such as `cantons`).
-2. Analytical SQL: top products, cantons and language regions, Black Friday, returns by category and seller.
-3. Extend the tests: per-table equality checks, generated from one template.
+Each as a reproducible scenario with commands, expected results and explanations (brief, Step D):
+1. Snapshots and time travel: change orders, inspect history, query earlier snapshots.
+2. Schema evolution: add `loyalty_tier` to customers without rewriting data (needs the full-compare ingest to cope
+   with an extra Iceberg column: decide and test).
+3. Partition evolution: e.g. months → days for recent orders.
+4. Updates and deletes: copy-on-write vs. merge-on-read, with the delete files visible.
+5. Metadata inspection (extend `bin/inspect-iceberg.sh`), compaction and snapshot expiry.
 
 ## Local environment notes
 
@@ -91,3 +97,4 @@ SeaweedFS; `iceberg.galaxberg.orders` with declared DDL and monthly hidden parti
   is what `mvn` picks up by default.
 - Podman machine: 6 CPUs, 10 GB RAM. After a reboot run `podman machine start`, then `bin/start-services.sh`.
 - Docker Desktop is installed but not running. Keep it that way to avoid socket conflicts.
+- In this shell, `grep` is aliased to `ugrep`; scripts use plain `grep` inside bash and are unaffected.
