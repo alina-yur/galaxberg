@@ -24,6 +24,8 @@ Details of that work are in git history (commit a7daf8b).
 
 ## Milestone 3: done ✅
 
+Committed as c1c0fb5 and pushed to GitHub (`alina-yur/galaxberg`, private) on 2026-10-28.
+
 | Piece | File(s) | What it does |
 |---|---|---|
 | DDL for 10 more tables | `lakehouse/iceberg/ddl/*.sql` | Explicit schemas in PostgreSQL's column order, comments, identifier fields (composite for inventory). Only `orders` is partitioned. |
@@ -85,8 +87,12 @@ Details of that work are in git history (commit a7daf8b).
 
 Each as a reproducible scenario with commands, expected results and explanations (brief, Step D):
 1. Snapshots and time travel: change orders, inspect history, query earlier snapshots.
-2. Schema evolution: add `loyalty_tier` to customers without rewriting data (needs the full-compare ingest to cope
-   with an extra Iceberg column: decide and test).
+2. Schema evolution: add `loyalty_tier` to customers without rewriting data.
+   **Decision needed first:** the full-compare ingest compares `SELECT *` on both sides, so an Iceberg-only column
+   breaks it (and the row-by-row test). Options: (a) compare an explicit column list taken from PostgreSQL, so Iceberg
+   may have extra columns; (b) add `loyalty_tier` in PostgreSQL too, as an application change that then flows
+   through; (c) run the scenario on a copy of the table. Leaning towards (b) + (a): realistic, and it makes the
+   pipeline tolerant of schema drift.
 3. Partition evolution: e.g. months → days for recent orders.
 4. Updates and deletes: copy-on-write vs. merge-on-read, with the delete files visible.
 5. Metadata inspection (extend `bin/inspect-iceberg.sh`), compaction and snapshot expiry.
