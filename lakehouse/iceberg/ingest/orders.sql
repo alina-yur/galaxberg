@@ -5,7 +5,9 @@
 --   PostgreSQL --(Spark JDBC, only changed rows)--> Spark --(MERGE: Parquet files)--> SeaweedFS (S3)
 --                                                      \--(commit: swap metadata pointer)--> iceberg_catalog DB
 --
--- Pattern: high-water mark + idempotent upsert.
+-- Pattern: high-water mark + idempotent upsert. The high-water mark (or
+-- watermark) is how far the last run got, like a resume token; an upsert
+-- updates a row if its key exists and inserts it otherwise.
 --   1. watermark = newest updated_at already in Iceberg (1970 on the first run)
 --   2. read from PostgreSQL only rows with updated_at >= watermark
 --   3. MERGE them into Iceberg by primary key: new orders are inserted,
@@ -15,11 +17,12 @@
 -- never in between. Re-running with no changes in PostgreSQL commits nothing.
 -- The first run is simply a MERGE into an empty table, i.e. a full load.
 --
--- Run with `make ingest` (after lakehouse/iceberg/ddl/orders.sql).
--- ${max_order_id} is passed in by the Makefile (SELECT max(order_id) in PostgreSQL).
+-- Run with `bin/ingest-to-iceberg.sh` (after lakehouse/iceberg/ddl/orders.sql).
+-- ${max_order_id} is passed in by bin/ingest-to-iceberg.sh (SELECT max(order_id) in PostgreSQL).
 --
--- Known limits of watermark ingestion (production would use CDC, e.g. Debezium
--- reading PostgreSQL's write-ahead log, which needs Kafka: out of scope here):
+-- Known limits of watermark ingestion. Production would use CDC (change data
+-- capture: a tool such as Debezium reads PostgreSQL's write-ahead log, its
+-- internal journal of every change), which needs Kafka: out of scope here.
 --   * Hard DELETEs in PostgreSQL are not seen. Galaxberg never deletes orders
 --     (cancellation is a status), so this is acceptable here.
 --   * A transaction that commits late with an older updated_at could be missed.
@@ -35,8 +38,9 @@ SET VAR watermark = (
 
 -- 2. A temporary view over the PostgreSQL table. Nothing is read yet; Spark
 --    only learns the schema. The read is split into 4 range queries on
---    order_id that run in parallel (the bounds only set the stride; rows
---    outside them still land in the first or last range). fetchsize makes the
+--    order_id that run in parallel, like splitting a list for a parallel
+--    stream. The bounds only decide where the ranges split; rows outside
+--    them are not lost, they land in the first or last range. fetchsize makes the
 --    PostgreSQL driver stream rows instead of buffering the whole result.
 CREATE OR REPLACE TEMPORARY VIEW pg_orders
 USING jdbc
@@ -55,8 +59,10 @@ OPTIONS (
 -- The variable is a constant by the time the query is planned, so Spark pushes
 -- "updated_at >= <watermark>" into the SQL it sends to PostgreSQL (visible as
 -- PushedFilters in EXPLAIN). Only changed rows cross the network.
--- The anti-join drops rows Iceberg already has in this version, so an
--- unchanged source yields an empty batch and nothing is committed.
+-- LEFT ANTI JOIN keeps only the source rows that have NO match on the right:
+-- here, rows Iceberg doesn't have yet in this version (re-read because of the
+-- 10-minute overlap). So an unchanged source yields an empty batch and
+-- nothing is committed.
 CACHE TABLE orders_batch AS
 SELECT s.*
 FROM pg_orders s

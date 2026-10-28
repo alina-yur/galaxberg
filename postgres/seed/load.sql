@@ -1,7 +1,7 @@
 -- =============================================================================
 -- Bulk-loads the generator's CSV files with COPY (much faster than INSERTs).
 -- Runs inside the postgres container, which mounts ./data/seed at
--- /galaxberg/seed-data. Invoked by `make seed` after 01_tables.sql.
+-- /galaxberg/seed-data. Invoked by `bin/seed-postgres.sh` after 01_tables.sql.
 -- =============================================================================
 \set ON_ERROR_STOP on
 SET search_path = marketplace;

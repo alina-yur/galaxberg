@@ -1,6 +1,6 @@
 -- =============================================================================
 -- Post-seed integrity checks. Each check raises an exception on failure, so
--- `psql -v ON_ERROR_STOP=1` exits non-zero and `make test-seed` fails.
+-- `psql -v ON_ERROR_STOP=1` exits non-zero and `bin/run-tests.sh postgres` fails.
 -- =============================================================================
 \set ON_ERROR_STOP on
 SET search_path = marketplace;

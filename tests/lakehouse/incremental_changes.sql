@@ -1,7 +1,7 @@
 -- =============================================================================
--- Simulates a day of OLTP activity for `make test-incremental`:
+-- Simulates a day of shop activity (OLTP: small transactional writes) for `bin/test-incremental-ingest.sh`:
 -- 3 paid orders get shipped (UPDATE) and 1 new order is placed (INSERT).
--- The following `make ingest` must pick up exactly these 4 rows.
+-- The following `bin/ingest-to-iceberg.sh` must pick up exactly these 4 rows.
 -- =============================================================================
 \set ON_ERROR_STOP on
 SET search_path = marketplace;

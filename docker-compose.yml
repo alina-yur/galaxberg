@@ -90,7 +90,7 @@ services:
 
   # ---------------------------------------------------------------------------
   # Java 21 data generator. Not a long-running service: invoked with
-  # `compose run --rm generator ...` by `make generate`.
+  # `compose run --rm generator ...` by `bin/seed-postgres.sh`.
   # ---------------------------------------------------------------------------
   generator:
     build:
@@ -102,7 +102,7 @@ services:
 
   # ---------------------------------------------------------------------------
   # Apache Spark 4.1 (Java 21) with Iceberg 1.12. A long-lived container that
-  # idles; `make ingest` etc. run `spark-sql` inside it. Each run is its own
+  # idles; `bin/ingest-to-iceberg.sh` etc. run `spark-sql` inside it. Each run is its own
   # local Spark application (UI on :4040 while it runs).
   # ---------------------------------------------------------------------------
   spark:

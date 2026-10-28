@@ -3,14 +3,14 @@
 --
 -- Every Iceberg table has companion tables (<table>.snapshots, .files, ...)
 -- that expose its metadata as rows, so you can explore the storage layer with
--- plain SQL. Run with `make inspect` (which also lists the raw S3 objects).
+-- plain SQL. Run with `bin/inspect-iceberg.sh` (which also lists the raw S3 objects).
 --
 -- The layers, top to bottom:
 --   catalog row -> metadata.json -> manifest list (snap-*.avro)
 --               -> manifests (*-m0.avro) -> data files (*.parquet)
 -- =============================================================================
 
-SELECT '--- A query: Black Friday 2025. The filter is on order_ts, so Iceberg can skip the 24 other monthly files using partition metadata' AS ` `;
+SELECT '--- A query: Black Friday 2025. The filter is on order_ts, so Iceberg skips the 24 other monthly files from metadata alone (checked by bin/run-tests.sh pruning)' AS ` `;
 SELECT count(*)                AS orders,
        sum(total_chf)          AS revenue_chf,
        round(avg(total_chf), 2) AS avg_basket_chf
@@ -18,7 +18,7 @@ FROM iceberg.galaxberg.orders
 WHERE order_ts >= TIMESTAMP '2025-11-28 00:00:00 Europe/Zurich'
   AND order_ts <  TIMESTAMP '2025-11-29 00:00:00 Europe/Zurich';
 
-SELECT '--- Snapshots: one per commit. CREATE OR REPLACE / INSERT / DELETE each add one' AS ` `;
+SELECT '--- Snapshots: one per commit that changes data (INSERT, MERGE, DELETE...). A MERGE into an empty table shows up as append' AS ` `;
 SELECT committed_at, snapshot_id, parent_id, operation,
        summary['added-data-files']  AS added_files,
        summary['added-records']     AS added_rows,
@@ -54,5 +54,5 @@ SELECT count(*) AS data_files, sum(record_count) AS rows,
        round(sum(file_size_in_bytes) / sum(record_count), 1) AS bytes_per_row
 FROM iceberg.galaxberg.orders.files;
 
-SELECT '--- metadata.json history (each commit writes a new one; the catalog points at the newest)' AS ` `;
+SELECT '--- metadata.json history: every change writes a new one, also changes without data (CREATE TABLE, SET IDENTIFIER FIELDS). The catalog points at the newest' AS ` `;
 SELECT timestamp, file FROM iceberg.galaxberg.orders.metadata_log_entries ORDER BY timestamp;

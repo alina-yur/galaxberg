@@ -11,7 +11,7 @@
 --
 -- plus a constraint demo: the database itself refuses to oversell.
 --
--- Run with `make oltp-demo`. The whole script runs inside ONE transaction that
+-- Run with `bin/run-oltp-demo.sh`. The whole script runs inside ONE transaction that
 -- is rolled back at the end, so the seeded dataset stays byte-for-byte
 -- reproducible for the lakehouse ingestion that follows. Every step would
 -- commit exactly the same way in a real application.

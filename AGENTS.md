@@ -11,7 +11,7 @@ Every file must survive an expert asking "why did you do it this way?".
 
 - **Production best practices by default.** If a shortcut is taken for the demo, say so in a comment, explain
   what production would do instead, and keep it out of the core pipeline. Example: ingestion uses declared DDL
-  and an idempotent `MERGE`, never `DROP TABLE` + CTAS; a clean demo slate comes from `make reset`.
+  and an idempotent `MERGE`, never `DROP TABLE` + CTAS; a clean demo slate comes from `bin/reset-everything.sh`.
 - **Every decision has a written reason.** Record it in the README's decision log (and STATUS.md while a
   milestone is in progress). "It worked" is not a reason; trade-offs and rejected alternatives are.
 - **No unverified claims.** Do not claim something works, is faster, or behaves a certain way unless it was
@@ -47,13 +47,13 @@ comments, **and in chat/progress messages to the owner**.
 - **SQL first** for transformations and analytics; Java where application logic helps; avoid Python.
 - **No frameworks or infrastructure beyond the brief**: no Kubernetes, Kafka, Flink, Trino or GUI frontend.
   No Spring unless a milestone needs a long-running service.
-- **Reproducible and idempotent**: deterministic data (fixed seed), `make` targets that can be rerun safely,
+- **Reproducible and idempotent**: deterministic data (fixed seed), `bin/` scripts that can be rerun safely,
   demos that leave the seeded data unchanged or say clearly what they change.
 - **Runs locally** with Podman (default) or Docker, without cloud accounts or paid services.
 
 ## Definition of done for a change
 
-1. It runs: the relevant `make` targets were executed, ideally from `make reset` for pipeline changes.
-2. It is tested: `make test` passes, and new behaviour has a check that fails when it breaks.
+1. It runs: the relevant `bin/` scripts were run, ideally from `bin/reset-everything.sh` for pipeline changes.
+2. It is tested: `bin/run-tests.sh` passes, and new behaviour has a check that fails when it breaks.
 3. It is explained: comments in the SQL/Java say why, and README/STATUS reflect what changed and what is
    still unverified.

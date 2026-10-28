@@ -1,12 +1,13 @@
 -- =============================================================================
 -- DDL for iceberg.galaxberg.orders. Created once, never dropped by pipelines.
 --
--- The schema is declared, not inferred from a query (CTAS would make every
--- column nullable and lose the documentation). Types map from PostgreSQL:
+-- The schema is declared, not inferred from a query. The shortcut would be
+-- CTAS (CREATE TABLE ... AS SELECT: create the table from a query's result),
+-- but then every column becomes nullable and the column comments are lost. Types map from PostgreSQL:
 --   BIGINT -> bigint, NUMERIC(12,2) -> decimal(12,2), CHAR(n)/TEXT -> string,
 --   TIMESTAMPTZ -> timestamp (Spark) = timestamptz (Iceberg): an instant, stored in UTC.
 --
--- Run by `make ingest` before every load; IF NOT EXISTS makes it a no-op once
+-- Run by `bin/ingest-to-iceberg.sh` before every load; IF NOT EXISTS makes it a no-op once
 -- the table exists. Schema changes later go through ALTER TABLE (Milestone 4).
 -- =============================================================================
 
@@ -52,7 +53,7 @@ TBLPROPERTIES (
 );
 
 -- Iceberg's way to declare a primary key: identifier fields. Engines and
--- tools (e.g. Flink upsert writers, CDC sinks) read it from the table metadata.
+-- tools (e.g. Flink upsert writers, change-data-capture sinks) read it from the table metadata.
 -- Like in every lakehouse format it is NOT enforced on write; the MERGE in
 -- the ingest job is what keeps order_id unique. Re-running is a no-op.
 ALTER TABLE iceberg.galaxberg.orders SET IDENTIFIER FIELDS order_id;
